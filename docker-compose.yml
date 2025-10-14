@@ -1,0 +1,9 @@
+version: "3.9"
+services:
+  http-fileserver:
+    build: content
+    container_name: http-fileserver
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./content:/app/content:ro

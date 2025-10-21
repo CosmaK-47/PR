@@ -4,6 +4,8 @@ import socket
 import sys
 from datetime import datetime, timezone
 from urllib.parse import unquote
+import time
+from urllib.parse import urlparse, parse_qs
 
 # Only allow these types (others => 404)
 ALLOWED_MIME = {

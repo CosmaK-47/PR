@@ -72,9 +72,9 @@ class Counter:
             with self.lock:
                 self.hits[key] += 1
         else:
-            # intentionally unsafe for the race demo
+            # intentionally unsafe for race demo
             current = self.hits[key]
-            time.sleep(0)           # encourage interleaving
+            time.sleep(0)
             self.hits[key] = current + 1
 
     def snapshot(self):
@@ -83,27 +83,98 @@ class Counter:
                 return dict(self.hits)
         return dict(self.hits)
 
-# ---------- simple token-bucket per IP ----------
+# ---------- RATE LIMITERS ----------
+# Thread-safe token-bucket (your original, kept as "token")
 class RateLimiter:
+    """
+    Thread-safe token bucket limiter that gracefully handles burst=0.
+    """
     def __init__(self, rate_per_sec=5, burst=5):
-        self.rate = rate_per_sec
-        self.burst = burst
+        self.rate = float(rate_per_sec)
+        # if burst==0, still allow at least 1 token capacity
+        self.capacity = max(1, int(burst))
         self.state = {}  # ip -> (tokens, last_time)
         self.lock = threading.Lock()
 
     def allow(self, ip):
         now = time.monotonic()
         with self.lock:
-            tokens, last = self.state.get(ip, (self.burst, now))
-            # add tokens since last
-            tokens = min(self.burst, tokens + self.rate * (now - last))
+            # Initialize new IP with 0 tokens (so no free burst if burst=0)
+            tokens, last = self.state.get(ip, (0.0, now))
+            # refill
+            tokens = min(self.capacity, tokens + self.rate * (now - last))
+            # decision
             if tokens >= 1:
                 tokens -= 1
                 self.state[ip] = (tokens, now)
                 return True
-            else:
-                self.state[ip] = (tokens, now)
-                return False
+            self.state[ip] = (tokens, now)
+            return False
+
+    def retry_after(self, ip: str) -> int:
+        with self.lock:
+            tokens, last = self.state.get(ip, (0.0, time.monotonic()))
+            if tokens >= 1:
+                return 0
+            missing = 1.0 - tokens
+            wait = missing / self.rate if self.rate > 0 else 1.0
+            return max(1, int(wait + 0.999))
+
+
+# NAIVE (non-thread-safe) fixed-window (for lab "naive method")
+class NaiveFixedWindowLimiter:
+    """
+    Very simple limiter: counts requests inside 1-second windows.
+    NOT thread-safe by design (demonstrates race conditions).
+    """
+    def __init__(self, rate_per_sec=5):
+        self.rate = float(rate_per_sec)
+        self.state = {}  # ip -> (window_start_second, count_in_window)
+
+    def allow(self, ip: str) -> bool:
+        now = int(time.monotonic())
+        start, cnt = self.state.get(ip, (now, 0))
+        if now != start:
+            start, cnt = now, 0
+        # racy increment:
+        if cnt < self.rate:
+            self.state[ip] = (start, cnt + 1)
+            return True
+        else:
+            self.state[ip] = (start, cnt)
+            return False
+
+    def retry_after(self, ip: str) -> int:
+        start, _ = self.state.get(ip, (int(time.monotonic()), 0))
+        now = int(time.monotonic())
+        return max(1, 1 - (now - start))
+
+# Thread-safe sliding window over 1s (alternative correct method)
+class SlidingWindowLimiter:
+    def __init__(self, rate_per_sec=5):
+        self.rate = int(rate_per_sec)
+        self.lock = threading.Lock()
+        self.events = defaultdict(deque)  # ip -> deque[timestamps]
+
+    def allow(self, ip: str) -> bool:
+        now = time.monotonic()
+        with self.lock:
+            dq = self.events[ip]
+            thr = now - 1.0
+            while dq and dq[0] < thr:
+                dq.popleft()
+            if len(dq) < self.rate:
+                dq.append(now)
+                return True
+            return False
+
+    def retry_after(self, ip: str) -> int:
+        with self.lock:
+            dq = self.events.get(ip)
+            if not dq:
+                return 1
+            wait = max(0.0, (dq[0] + 1.0) - time.monotonic())
+            return max(1, int(wait + 0.999))
 
 # ---------- directory listing with counters ----------
 def list_directory(abs_dir, url_prefix, counters: Counter):
@@ -160,7 +231,7 @@ def serve_file(conn, abs_path, url_path, counters: Counter):
             conn.sendall(chunk)
 
 # ---------- per-connection handler ----------
-def handle_client(conn, addr, base_dir, counters: Counter, limiter: RateLimiter, sleep_sec=0.0):
+def handle_client(conn, addr, base_dir, counters: Counter, limiter, sleep_sec=0.0, honor_xff=False):
     with conn:
         req, headers = read_request(conn)
         if req is None:
@@ -176,14 +247,21 @@ def handle_client(conn, addr, base_dir, counters: Counter, limiter: RateLimiter,
                                        extra_headers=["Allow: GET"]))
             conn.sendall(body); return
 
-        # Rate limiting
+        # Determine client IP (optional: honor X-Forwarded-For for lab testing)
         ip = addr[0]
-        if not limiter.allow(ip):
+        if honor_xff:
+            xff = headers.get("x-forwarded-for")
+            if xff:
+                ip = xff.split(",")[0].strip()
+
+        # Rate limiting (enabled)
+        if limiter is not None and not limiter.allow(ip):
+            ra = getattr(limiter, "retry_after", lambda _: 1)(ip)
             body = b"<h1>429 Too Many Requests</h1>"
             conn.sendall(build_headers(429, "Too Many Requests",
                                        content_length=len(body),
                                        content_type="text/html; charset=utf-8",
-                                       extra_headers=["Retry-After: 1"]))
+                                       extra_headers=[f"Retry-After: {ra}"]))
             conn.sendall(body); return
 
         # optional simulated work
@@ -228,7 +306,11 @@ def main():
     ap.add_argument("--sleep", type=float, default=0.0, help="simulate work inside handler (seconds)")
     ap.add_argument("--unsafe-counter", action="store_true", help="use a counter without a lock to show race")
     ap.add_argument("--rate", type=float, default=5.0, help="rate limit per IP (req/s)")
-    ap.add_argument("--burst", type=int, default=5, help="burst size for rate limit")
+    ap.add_argument("--burst", type=int, default=5, help="burst size for token bucket")
+    ap.add_argument("--limiter", choices=["token", "naive", "sliding"], default="token",
+                    help="rate limiting algorithm")
+    ap.add_argument("--honor-xff", action="store_true",
+                    help="(lab only) trust X-Forwarded-For to simulate different client IPs")
     args = ap.parse_args()
 
     base_dir = os.path.abspath(args.serve_dir)
@@ -236,7 +318,17 @@ def main():
         print(f"Error: directory not found: {base_dir}", file=sys.stderr); sys.exit(2)
 
     counters = Counter(use_lock=not args.unsafe_counter)
-    limiter  = RateLimiter(rate_per_sec=args.rate, burst=args.burst)
+
+    if args.limiter == "naive":
+        limiter = NaiveFixedWindowLimiter(rate_per_sec=args.rate)
+    elif args.limiter == "sliding":
+        limiter = SlidingWindowLimiter(rate_per_sec=args.rate)
+    else:
+        limiter = RateLimiter(rate_per_sec=args.rate, burst=args.burst)
+
+    print(f"Rate limit: {args.rate} req/sec, "
+          f"burst: {args.burst if args.limiter=='token' else '-'} "
+          f"[{args.limiter}]")
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -248,13 +340,13 @@ def main():
             with ThreadPoolExecutor(max_workers=args.pool) as pool:
                 while True:
                     conn, addr = s.accept()
-                    pool.submit(handle_client, conn, addr, base_dir, counters, limiter, args.sleep)
+                    pool.submit(handle_client, conn, addr, base_dir, counters, limiter, args.sleep, args.honor_xff)
         else:
             # thread-per-connection
             while True:
                 conn, addr = s.accept()
                 t = threading.Thread(target=handle_client,
-                                     args=(conn, addr, base_dir, counters, limiter, args.sleep),
+                                     args=(conn, addr, base_dir, counters, limiter, args.sleep, args.honor_xff),
                                      daemon=True)
                 t.start()
 

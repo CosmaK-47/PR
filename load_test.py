@@ -3,8 +3,16 @@ import sys, time, urllib.request
 import concurrent.futures as cf
 
 def one(url):
-    with urllib.request.urlopen(url, timeout=10) as r:
-        return r.status, len(r.read())
+    import urllib.error
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            return r.status, len(r.read())
+    except urllib.error.HTTPError as e:
+        # Return the status instead of raising
+        return e.code, 0
+    except Exception:
+        # Any other error (timeout, connection reset)
+        return 0, 0
 
 def main():
     if len(sys.argv) < 3:

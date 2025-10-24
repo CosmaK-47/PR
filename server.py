@@ -155,6 +155,15 @@ def handle_client(conn, addr, base_dir):
         conn.sendall(b"Bad Request")
         return
     method, raw_path, version = req
+
+    qs = parse_qs(urlparse(raw_path).query)
+    try:
+        extra = float(qs.get("sleep", [0])[0])
+        if 0 <= extra <= 5:
+            time.sleep(extra)
+    except Exception:
+        pass
+
     if method != "GET":
         body = b"<h1>405 Method Not Allowed</h1>"
         conn.sendall(build_headers(405, "Method Not Allowed",
@@ -199,7 +208,7 @@ def main():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((host, port))
-        s.listen(1)                 # single connection at a time
+        s.listen(50)                 # single connection at a time
         s.settimeout(30)            # accept timeout
 
         print(f"Serving {base_dir} on http://{host}:{port}  (Ctrl+C to stop)")
